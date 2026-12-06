@@ -1,17 +1,19 @@
 use anyhow::{self, Context};
 
-use std::{collections::HashMap, fs, io::Read};
+use std::{cmp::Ordering, collections::HashMap, fs, io::Read};
 
 fn main() -> anyhow::Result<()> {
     let mut input = String::new();
-    fs::File::open("example.txt")?.read_to_string(&mut input)?;
+    fs::File::open("input.txt")?.read_to_string(&mut input)?;
     solve(input)
 }
 
 fn solve(input: String) -> anyhow::Result<()> {
-    let square_grid = SquareGrid::try_from(input.as_str())?;
+    let light_connections = LightConnections::try_from(input.as_str())?;
 
-    println!("{:?}", square_grid);
+    let middle = light_connections.find_middle()?;
+
+    println!("{}", middle);
 
     Ok(())
 }
@@ -64,28 +66,43 @@ impl TryFrom<&str> for LightConnections {
     }
 }
 
-impl TryInto<SquareGrid> for LightConnections {
-    type Error = anyhow::Error;
-
-    fn try_into(self) -> Result<SquareGrid, Self::Error> {
-        let mut grid = SquareGrid::with_size(self.size());
-
-        // find any corner (only 2 connections) and use it as the origin of the grid
-        let corner = self
+impl LightConnections {
+    // find the middle of the grid by going from a corner and moving along the diagonal
+    fn find_middle(&self) -> anyhow::Result<&u32> {
+        // find any corner (only 2 connections) and get its 2 neighbors
+        let Some((mut corner, (mut neighbor_1, mut neighbor_2))) = self
             .0
             .iter()
-            .find_map(|(id, conn)| (conn.len() == 2).then(|| id))
-            .context("couldn't find any light with only 2 connections")?;
+            .find_map(|(id, conn)| (conn.len() == 2).then(|| (id, (&conn[0], &conn[1]))))
+        else {
+            anyhow::bail!("couldn't find any light with only 2 connections")
+        };
 
-        // start updating the grid from the corner
-        grid.try_set(0, 0, *corner)?;
+        // move along the diagonal by getting the common neighbor between the 2 neighbors
+        // this will be the new corner and the new 2 neighbors will be the other 2 neighbors
+        // of the new corner
+        for _ in 0..(self.size() - 1) / 2 {
+            let neighbor_1_connections = self.0.get(neighbor_1).context("couldn't get neighbor 1 connections")?;
+            let neighbor_2_connections = self.0.get(neighbor_2).context("couldn't get neighbor 2 connections")?;
 
-        // fill in the upper-left section grid
-        for col in 0..self.size() {
+            corner = neighbor_1_connections
+                .iter()
+                .filter(|conn| neighbor_2_connections.contains(*conn) && *conn != corner)
+                .next()
+                .context("couldn't get common neighbor")?;
+
+            let mut new_neighbors = self
+                .0
+                .get(corner)
+                .context("couldn't get new corner connections")?
+                .iter()
+                .filter(|conn| **conn != *neighbor_1 && **conn != *neighbor_2);
             
+            neighbor_1 = new_neighbors.next().context("couldn't get new neighbor 1")?;
+            neighbor_2 = new_neighbors.next().context("couldn't get new neighbor 2")?;
         }
 
-        Ok(grid)
+        Ok(corner)
     }
 }
 
@@ -120,12 +137,19 @@ impl SquareGrid {
             .map(|v| *v = value)
             .context("couldn't set value in grid")
     }
-}
 
-impl TryFrom<&str> for SquareGrid {
-    type Error = anyhow::Error;
+    pub fn get_diagonal_points(&mut self, diag_idx: usize) -> Option<Vec<(usize, usize)>> {
+        if diag_idx > 2 * self.size {
+            return None;
+        }
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        LightConnections::try_from(value)?.try_into()
+        Some(match diag_idx.cmp(&(self.size - 1)) {
+            // lower diag
+            Ordering::Greater => (0..(2 * self.size - diag_idx - 1))
+                .map(|k| (self.size - 1 - k, k + (diag_idx - self.size + 1)))
+                .collect(),
+            // upper diag + main diag
+            _ => (0..diag_idx + 1).map(|k| (diag_idx - k, k)).collect(),
+        })
     }
 }
