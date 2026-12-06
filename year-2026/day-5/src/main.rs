@@ -1,4 +1,4 @@
-use anyhow;
+use anyhow::{self, Context};
 use itertools::Itertools;
 
 use std::{collections::HashSet, fs, io::Read, iter};
@@ -39,7 +39,7 @@ impl TryFrom<&str> for Microwave {
             .split_whitespace()
             .map(|line| Button::try_from(line))
             .collect::<Result<Vec<_>, _>>()
-            .expect("cannot create microware")
+            .context("cannot create microware")?
             .into_boxed_slice();
 
         Ok(Self {
@@ -179,7 +179,9 @@ impl TryFrom<&str> for Button {
 
         // mult and div: get first char to check if it's '*' or '/'
         let mut cloned = chars.clone();
-        let operation = cloned.next().expect("cannot get first inner char");
+        let operation = cloned
+            .next()
+            .context("cannot get first inner char")?;
 
         if let Ok(value) = cloned.as_str().parse::<u32>() {
             match operation {
@@ -194,11 +196,11 @@ impl TryFrom<&str> for Button {
         let first = cloned
             .next()
             .and_then(|c| c.to_digit(10))
-            .expect("cannot parse first char to number");
+            .context("cannot parse first char to number")?;
         let last = cloned
             .next_back()
             .and_then(|c| c.to_digit(10))
-            .expect("cannot parse last char to number");
+            .context("cannot parse last char to number")?;
 
         if cloned.as_str() == "->" {
             return Ok(Button::REPLACE(first, last));
