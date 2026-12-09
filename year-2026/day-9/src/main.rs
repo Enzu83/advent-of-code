@@ -1,10 +1,14 @@
 use anyhow::{self, Context};
 
-use std::{fmt, fs, io::Read};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt, fs,
+    io::Read,
+};
 
 fn main() -> anyhow::Result<()> {
     let mut input = String::new();
-    fs::File::open("input.txt")?.read_to_string(&mut input)?;
+    fs::File::open("example.txt")?.read_to_string(&mut input)?;
     solve(input)
 }
 
@@ -20,7 +24,9 @@ fn solve(input: String) -> anyhow::Result<()> {
     println!("Time to print resolved grid: {}", mainboard.time_to_print());
 
     mainboard.resolve_circuit();
-    
+
+    println!("{}", mainboard);
+
     Ok(())
 }
 
@@ -44,7 +50,7 @@ impl Mainboard {
         for (row, line) in s.trim().lines().enumerate() {
             for (col, ch) in line.chars().enumerate() {
                 let tile = Tile::parse(ch)?;
-                grid.set(row, col, tile)?;
+                grid.set(row, col, tile);
             }
         }
 
@@ -52,19 +58,91 @@ impl Mainboard {
     }
 
     fn resolve_grid(&mut self) {
-        // iterate multiple times to resolve tile that depends on later tiles to be resolved
+        // iterate as many times as there's rows to resolve tiles that depends on later tiles to be resolved
         // Optimisation: Could be removed by iterating correctly on the grid (from corners to center)
         for _ in 0..self.grid.rows() {
             for (row, col) in self.grid.tiles().collect::<Vec<_>>() {
                 if self.grid.get(row, col).is_some_and(|tile| tile.is_empty()) {
-                    self.grid.compute_tile(row, col).unwrap();
+                    self.grid.resolve_tile(row, col);
                 }
             }
         }
     }
 
     fn resolve_circuit(&mut self) {
-        todo!()
+        // start from the top-left corner
+        let start = (0, 0);
+        let tile = self.grid.get(start.0, start.1).cloned().unwrap();
+        let mut path = VecDeque::from([(start, tile)]);
+
+        // put what has been tried, some are removed when the path is reverted
+        let mut visited = HashSet::new();
+
+        let number_of_tiles = self.grid.rows() * self.grid.cols();
+
+        // iterate until the path has tiles and doesn't contain all the tiles
+        while path.iter().len() < number_of_tiles
+            && let Some(((row, col), tile)) = path.back().cloned()
+        {
+            println!("({}, {}), {}", row, col, tile);
+            // insert (pos, tile) in explored tiles
+            visited.insert((row, col, tile.clone()));
+
+            //println!("{:?}", visited);
+            // get the next tile by getting all the remaining compatible neighbors
+            // conditions: neighbor exists, its tile isn't explored yet and can be connected with the current tile
+            let neighbors: Vec<_> = DIRECTIONS
+                .into_iter()
+                // neighbor exists
+                .filter_map(|dir| {
+                    self.grid
+                        .get_neighbor_position(row, col, dir)
+                        .and_then(|(r, c)| Some((r, c, dir)))
+                })
+                .filter_map(|(r, c, dir)| self.grid.get(r, c).and_then(|t| Some((r, c, dir, t))))
+                .filter_map(|(r, c, dir, t)| {
+                    tile.can_be_connected_with(t, dir)
+                        .then(|| ((r, c), dir, t.clone()))
+                })
+                .filter(|((r, c), _, t)| !visited.contains(&(*r, *c, t.clone())))
+                .collect();
+
+            println!("{:?}", neighbors);
+            println!();
+
+            // check if a neighbor is an already resolved tile. if so, take this path
+            if let Some(((next_row, next_col), _, next_tile)) =
+                neighbors.iter().find(|(_, _, t)| !t.is_empty()).cloned()
+            {
+                path.push_back(((next_row, next_col), next_tile));
+                continue;
+            }
+
+            // unresolved tile case (ie. empty tile)
+            let Some(((next_row, next_col), dir, original_next_tile)) =
+                neighbors.into_iter().next()
+            else {
+                // couldn't progress more in the path: reverting the last tile in the path
+                path.pop_back();
+                continue;
+            };
+
+            for next_tile in CONNECTABLE_TILE {
+                if tile.can_be_connected_with(&next_tile, dir) {
+                    visited.insert((next_row, next_col, original_next_tile.clone()));
+                    path.push_back(((next_row, next_col), next_tile.clone()));
+                }
+            }
+        }
+
+        let mut v: Vec<_> = visited.iter().collect();
+        v.sort_by(|(r1, c1, _), (r2, c2, _)| (*r1, *c1).cmp(&(*r2, *c2)));
+        println!("{:?}", v);
+        println!("{:?}", path);
+
+        for ((row, col), tile) in path {
+            self.grid.set(row, col, tile);
+        }
     }
 
     fn time_to_print(&self) -> u64 {
@@ -136,42 +214,74 @@ impl Grid {
         self.data.get_mut(self.to_index(row, col))
     }
 
-    fn set(&mut self, row: usize, col: usize, value: Tile) -> anyhow::Result<()> {
+    fn set(&mut self, row: usize, col: usize, value: Tile) -> Option<&Tile> {
         let Some(v) = self.get_mut(row, col) else {
-            anyhow::bail!(
-                "couldn't get value referencce at ({}, {}), grid size is {:?}",
-                row,
-                col,
-                self.size
-            )
+            return None;
         };
 
-        Ok(*v = value)
+        *v = value;
+        Some(v)
     }
 
-    fn compute_tile(&mut self, row: usize, col: usize) -> anyhow::Result<()> {
-        if let Some(tile) = Neighbors::get(&self, row, col).compute_tile() {
-            return self.set(row, col, tile);
-        }
+    // Return the reference to the tile if one was inserted
+    fn resolve_tile(&mut self, row: usize, col: usize) -> Option<&Tile> {
+        let Some(tile) = Neighbors::get(&self, row, col).resolve_tile() else {
+            return None;
+        };
 
-        Ok(())
+        self.set(row, col, tile)
     }
 
-    fn get_neighbor(&self, row: usize, col: usize, neighbor: Direction) -> Option<&Tile> {
-        match neighbor {
+    fn get_neighbor(&self, row: usize, col: usize, direction: Direction) -> Option<&Tile> {
+        let Some((row, col)) = self.get_neighbor_position(row, col, direction) else {
+            return None;
+        };
+
+        self.get(row, col)
+    }
+
+    fn get_neighbor_position(
+        &self,
+        row: usize,
+        col: usize,
+        direction: Direction,
+    ) -> Option<(usize, usize)> {
+        match direction {
             Direction::RIGHT => (col + 1 < self.cols())
-                .then(|| self.get(row, col + 1))
+                .then(|| Some((row, col + 1)))
                 .unwrap_or(None),
-            Direction::LEFT => (col > 0).then(|| self.get(row, col - 1)).unwrap_or(None),
-            Direction::TOP => (row > 0).then(|| self.get(row - 1, col)).unwrap_or(None),
+            Direction::LEFT => (col > 0).then(|| Some((row, col - 1))).unwrap_or(None),
+            Direction::TOP => (row > 0).then(|| Some((row - 1, col))).unwrap_or(None),
             Direction::BOTTOM => (row + 1 < self.rows())
-                .then(|| self.get(row + 1, col))
+                .then(|| Some((row + 1, col)))
                 .unwrap_or(None),
         }
+    }
+
+    fn get_possible_tiles(&self) -> HashMap<(usize, usize), HashSet<Tile>> {
+        let mut map = HashMap::new();
+
+        for (row, col) in self.tiles() {
+            if let Some(possible_tiles) = self.get_possible_tiles_for(row, col)
+                && !possible_tiles.is_empty()
+            {
+                map.insert((row, col), possible_tiles);
+            }
+        }
+
+        map
+    }
+
+    fn get_possible_tiles_for(&self, row: usize, col: usize) -> Option<HashSet<Tile>> {
+        if self.get(row, col).is_some_and(|tile| !tile.is_empty()) {
+            return None;
+        }
+
+        Some(Neighbors::get(self, row, col).get_possible_tiles())
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Tile {
     EMPTY,
     WALL,
@@ -182,6 +292,15 @@ enum Tile {
     BOTTOMRIGHT,
     BOTTOMLEFT,
 }
+
+const CONNECTABLE_TILE: [Tile; 6] = [
+    Tile::HORIZONTAL,
+    Tile::VERTICAL,
+    Tile::BOTTOMRIGHT,
+    Tile::BOTTOMLEFT,
+    Tile::TOPRIGHT,
+    Tile::TOPLEFT,
+];
 
 impl Default for Tile {
     fn default() -> Self {
@@ -231,6 +350,57 @@ impl Tile {
         }
     }
 
+    fn can_be_connected_with(&self, other: &Self, dir: Direction) -> bool {
+        match self {
+            Self::HORIZONTAL => match dir {
+                Direction::LEFT => other.match_dir(Direction::LEFT),
+                Direction::RIGHT => other.match_dir(Direction::RIGHT),
+                _ => false,
+            },
+            Self::VERTICAL => match dir {
+                Direction::BOTTOM => other.match_dir(Direction::BOTTOM),
+                Direction::TOP => other.match_dir(Direction::TOP),
+                _ => false,
+            },
+            Self::BOTTOMLEFT => match dir {
+                Direction::BOTTOM => other.match_dir(Direction::BOTTOM),
+                Direction::LEFT => other.match_dir(Direction::LEFT),
+                _ => false,
+            },
+            Self::BOTTOMRIGHT => match dir {
+                Direction::BOTTOM => other.match_dir(Direction::BOTTOM),
+                Direction::RIGHT => other.match_dir(Direction::RIGHT),
+                _ => false,
+            },
+            Self::TOPLEFT => match dir {
+                Direction::TOP => other.match_dir(Direction::TOP),
+                Direction::LEFT => other.match_dir(Direction::LEFT),
+                _ => false,
+            },
+            Self::TOPRIGHT => match dir {
+                Direction::TOP => other.match_dir(Direction::TOP),
+                Direction::RIGHT => other.match_dir(Direction::RIGHT),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn match_dir(&self, direction: Direction) -> bool {
+        if matches!(self, Self::EMPTY) {
+            return true;
+        }
+
+        match direction {
+            Direction::RIGHT => matches!(self, Self::HORIZONTAL | Self::BOTTOMLEFT | Self::TOPLEFT),
+            Direction::LEFT => {
+                matches!(self, Self::HORIZONTAL | Self::BOTTOMRIGHT | Self::TOPRIGHT)
+            }
+            Direction::BOTTOM => matches!(self, Self::VERTICAL | Self::TOPLEFT | Self::TOPRIGHT),
+            Direction::TOP => matches!(self, Self::VERTICAL | Self::BOTTOMLEFT | Self::BOTTOMRIGHT),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         matches!(self, Tile::EMPTY)
     }
@@ -265,7 +435,9 @@ impl<'a> Neighbors<'a> {
         }
     }
 
-    fn compute_tile(self) -> Option<Tile> {
+    // return the only possible tile based on its neighbor
+    // if there's no candidates or multiple ones, None is returned
+    fn resolve_tile(&self) -> Option<Tile> {
         // case 1: both ends can be connected (ie. tiles)
 
         // horizontal
@@ -298,41 +470,8 @@ impl<'a> Neighbors<'a> {
             return Some(Tile::TOPLEFT);
         }
 
-        // case 2: both ends are not connectable (ie. tile that can't be connected)
-        // then it can only be the tile that connects the other two directions
-
-        // horizontal
-        if self.not_connectable(Direction::RIGHT) && self.not_connectable(Direction::LEFT) {
-            return Some(Tile::VERTICAL);
-        }
-
-        // vertical
-        if self.not_connectable(Direction::BOTTOM) && self.not_connectable(Direction::TOP) {
-            return Some(Tile::HORIZONTAL);
-        }
-
-        // bottom right
-        if self.not_connectable(Direction::BOTTOM) && self.not_connectable(Direction::RIGHT) {
-            return Some(Tile::TOPLEFT);
-        }
-
-        // bottom left
-        if self.not_connectable(Direction::BOTTOM) && self.not_connectable(Direction::LEFT) {
-            return Some(Tile::TOPRIGHT);
-        }
-
-        // top right
-        if self.not_connectable(Direction::TOP) && self.not_connectable(Direction::RIGHT) {
-            return Some(Tile::BOTTOMLEFT);
-        }
-
-        // top left
-        if self.not_connectable(Direction::TOP) && self.not_connectable(Direction::LEFT) {
-            return Some(Tile::BOTTOMRIGHT);
-        }
-
-        // case 3: at least of the ends is empty
-        // there should be not other accesible tile to resolve the tile
+        // case 2: at least of the ends is empty
+        // there should be no other accesible tile to resolve the tile
 
         // horizontal
         if self.accesible(Direction::RIGHT)
@@ -391,22 +530,72 @@ impl<'a> Neighbors<'a> {
         None
     }
 
+    // get all tiles that respect the connections of the neighbors
+    // empty tiles are treated as possible connections
+    fn get_possible_tiles(&self) -> HashSet<Tile> {
+        let mut possible_tiles = HashSet::new();
+
+        // horizontal
+        if self.accesible(Direction::RIGHT)
+            && self.accesible(Direction::LEFT)
+            && !self.connectable(Direction::BOTTOM)
+            && !self.connectable(Direction::TOP)
+        {
+            possible_tiles.insert(Tile::HORIZONTAL);
+        }
+
+        // vertical
+        if self.accesible(Direction::BOTTOM)
+            && self.accesible(Direction::TOP)
+            && !self.connectable(Direction::RIGHT)
+            && !self.connectable(Direction::LEFT)
+        {
+            possible_tiles.insert(Tile::VERTICAL);
+        }
+
+        // bottom right
+        if self.accesible(Direction::BOTTOM)
+            && self.accesible(Direction::RIGHT)
+            && !self.connectable(Direction::TOP)
+            && !self.connectable(Direction::LEFT)
+        {
+            possible_tiles.insert(Tile::BOTTOMRIGHT);
+        }
+
+        // bottom left
+        if self.accesible(Direction::BOTTOM)
+            && self.accesible(Direction::LEFT)
+            && !self.connectable(Direction::TOP)
+            && !self.connectable(Direction::RIGHT)
+        {
+            possible_tiles.insert(Tile::BOTTOMLEFT);
+        }
+
+        // top right
+        if self.accesible(Direction::TOP)
+            && self.accesible(Direction::RIGHT)
+            && !self.connectable(Direction::BOTTOM)
+            && !self.connectable(Direction::LEFT)
+        {
+            possible_tiles.insert(Tile::TOPRIGHT);
+        }
+
+        // top left
+        if self.accesible(Direction::TOP)
+            && self.accesible(Direction::LEFT)
+            && !self.connectable(Direction::BOTTOM)
+            && !self.connectable(Direction::RIGHT)
+        {
+            possible_tiles.insert(Tile::TOPLEFT);
+        }
+
+        possible_tiles
+    }
+
     // check if there's a tile that can be connected
     fn connectable(&self, direction: Direction) -> bool {
         self.direction_to_tile(direction)
             .is_some_and(|tile| tile.connectable_to(direction))
-    }
-
-    // check if there's a tile and if it cannot be connected
-    fn not_connectable(&self, direction: Direction) -> bool {
-        let Some(tile) = self.direction_to_tile(direction) else {
-            return false;
-        };
-
-        match tile {
-            Tile::EMPTY => false,
-            other => !other.connectable_to(direction),
-        }
     }
 
     // check if there's a empty tile
@@ -420,7 +609,7 @@ impl<'a> Neighbors<'a> {
         self.connectable(direction) || self.free(direction)
     }
 
-    fn direction_to_tile(&'a self, direction: Direction) -> &'a Option<&'a Tile> {
+    fn direction_to_tile(&self, direction: Direction) -> &Option<&Tile> {
         match direction {
             Direction::RIGHT => &self.right,
             Direction::LEFT => &self.left,
@@ -430,10 +619,17 @@ impl<'a> Neighbors<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Direction {
     RIGHT,
     LEFT,
     TOP,
     BOTTOM,
 }
+
+const DIRECTIONS: [Direction; 4] = [
+    Direction::RIGHT,
+    Direction::LEFT,
+    Direction::BOTTOM,
+    Direction::TOP,
+];
